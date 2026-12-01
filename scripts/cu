@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""cu — 给 agent 用的 computer-use 工具（Umbriel / wlroots Wayland）
+
+看：grim 截图（逐输出截图后拼成一张整屏画布，坐标 = 逻辑像素）
+找：`umbriel subscribe windows`（一次拿全部窗口的 id / app_id / 标题 / 几何）
+动：cu-vp（zwlr_virtual_pointer 绝对坐标，绕过指针加速）+ ydotool（键盘 uinput）
+
+坐标约定：所有 x/y 都是 **逻辑像素**（合成器布局坐标）；截图里 image_px 乘 `scale` 得到逻辑坐标。
+用法见 `cu <cmd> -h`。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SHOT_DIR = Path(os.environ.get("CU_SHOT_DIR", "/tmp/opencode/cu"))
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "cu"
+STATE_FILE = STATE_DIR / "pointer.json"
+HERE = Path(__file__).resolve().parent
+SESSION_ENV = Path(os.environ.get("CU_SESSION_ENV", HERE / "session-env.sh"))
+VP = HERE / "cu-vp"
+
+
+# ---------------------------------------------------------------- 会话环境
+
+def session_env() -> dict:
+    """agent shell 不在图形会话里：从会话进程的 environ 捞回 WAYLAND_DISPLAY 等。"""
+    env = dict(os.environ)
+    try:
+        out = subprocess.run([str(SESSION_ENV)], capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines():
+            m = re.match(r"export ([A-Za-z_][A-Za-z0-9_]*)=(.*)", line.strip())
+            if m:
+                env[m.group(1)] = m.group(2).strip("'")
+    except Exception:
+        pass
+    env.setdefault("YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket")
+    return env
+
+
+ENV = session_env()
+
+
+def run(argv, *, check=True, timeout=30) -> subprocess.CompletedProcess:
+    p = subprocess.run(argv, capture_output=True, text=True, env=ENV, timeout=timeout)
+    if check and p.returncode != 0:
+        raise SystemExit(f"! {' '.join(map(str, argv))} 失败 ({p.returncode})\n{p.stdout}{p.stderr}")
+    return p
+
+
+def umbriel(*args, check=True, timeout=15) -> str:
+    return run(["umbriel", *map(str, args)], check=check, timeout=timeout).stdout
+
+
+def vp(*args) -> subprocess.CompletedProcess:
+    return run([str(VP), *map(str, args)], timeout=15)
+
+
+# ---------------------------------------------------------------- 窗口
+
+def windows() -> list[dict]:
+    """一次订阅拿快照：`umbriel subscribe windows` 先吐一行 JSON，再持续推送。"""
+    p = subprocess.Popen(["umbriel", "subscribe", "windows"], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, env=ENV)
+    try:
+        line = p.stdout.readline() if p.stdout else ""
+    finally:
+        p.kill()
+        p.wait(timeout=5)
+    start = line.find("{")
+    if start < 0:
+        raise SystemExit(f"! 解析窗口列表失败: {line[:200]}")
+    try:
+        data = json.loads(line[start:])["data"]
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"! 解析窗口列表失败: {exc}: {line[:200]}")
+    return [
+        {
+            "id": w.get("id", ""),
+            "cls": w.get("app_id", ""),
+            "title": w.get("title", ""),
+            "x": w.get("x", 0),
+            "y": w.get("y", 0),
+            "w": w.get("w", 0),
+            "h": w.get("h", 0),
+            "active": bool(w.get("focused") or w.get("active")),
+            "minimized": bool(w.get("minimized")),
+            "floating": bool(w.get("floating")),
+            "output": w.get("output", ""),
+            "workspace": w.get("workspace", ""),
+            "pid": w.get("pid", 0),
+        }
+        for w in data
+    ]
+
+
+# ---------------------------------------------------------------- 输出 / 布局
+
+OUT_HEAD_RE = re.compile(r'^(\S+) "(.*)"\s*$')
+CUR_MODE_RE = re.compile(r"^(\d+)x(\d+) @")
+
+
+def outputs() -> list[dict]:
+    """解析 `umbriel outputs`：逻辑位置、缩放、当前模式（物理像素）。"""
+    outs: list[dict] = []
+    cur: dict | None = None
+    for line in umbriel("outputs").splitlines():
+        m = OUT_HEAD_RE.match(line)
+        if m:
+            cur = {"name": m.group(1), "desc": m.group(2), "enabled": True,
+                   "power": "on", "scale": 1.0, "x": 0, "y": 0, "mode": None}
+            outs.append(cur)
+            continue
+        if cur is None:
+            continue
+        s = line.strip()
+        if s.startswith("Enabled:"):
+            cur["enabled"] = s.split(":", 1)[1].strip() == "yes"
+        elif s.startswith("Power:"):
+            cur["power"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Position:"):
+            x, y = s.split(":", 1)[1].strip().split(",")
+            cur["x"], cur["y"] = int(x), int(y)
+        elif s.startswith("Scale:"):
+            cur["scale"] = float(s.split(":", 1)[1].strip())
+        elif CUR_MODE_RE.match(s) and ", current)" in s:
+            w, h = CUR_MODE_RE.match(s).groups()
+            cur["mode"] = (int(w), int(h))
+    return outs
+
+
+def layout() -> dict:
+    """逻辑布局：原点、总尺寸、每个输出的逻辑矩形与缩放。"""
+    outs = [o for o in outputs() if o["enabled"]]
+    if not outs:
+        raise SystemExit("! 没有启用的输出（umbriel outputs 为空）")
+    for o in outs:
+        if not o["mode"]:
+            raise SystemExit(f"! 输出 {o['name']} 没有当前模式")
+        o["logical_w"] = round(o["mode"][0] / o["scale"])
+        o["logical_h"] = round(o["mode"][1] / o["scale"])
+    scales = sorted({round(o["scale"], 4) for o in outs})
+    return {
+        "origin": (min(o["x"] for o in outs), min(o["y"] for o in outs)),
+        "w": max(o["x"] + o["logical_w"] for o in outs) - min(o["x"] for o in outs),
+        "h": max(o["y"] + o["logical_h"] for o in outs) - min(o["y"] for o in outs),
+        "outputs": outs,
+        "uniform_scale": scales[0] if len(scales) == 1 else None,
+    }
+
+
+# ---------------------------------------------------------------- 指针
+
+def session_id() -> str | None:
+    try:
+        out = subprocess.run(["loginctl", "list-sessions", "--no-legend"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 2 and f[1] == str(os.getuid()):
+            return f[0]
+    return None
+
+
+def locked() -> bool:
+    sid = session_id()
+    if not sid:
+        return False
+    try:
+        out = subprocess.run(["loginctl", "show-session", sid, "-p", "LockedHint", "--value"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return False
+    return out.strip().lower() == "yes"
+
+
+def guard() -> None:
+    """锁屏时绝不注入输入，否则会打进密码框。"""
+    if locked():
+        raise SystemExit("! 屏幕已锁定，输入会打到锁屏界面，已中止（解锁后再试）")
+
+
+def remember(x: int, y: int) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps({"x": x, "y": y, "at": time.time()}))
+
+
+def pos() -> tuple[int, int] | None:
+    """Wayland 没有读指针位置的协议：返回本工具最后一次落点（只有 cu 动过指针时才准）。"""
+    try:
+        d = json.loads(STATE_FILE.read_text())
+        return int(d["x"]), int(d["y"])
+    except Exception:
+        return None
+
+
+def move_to(x: int, y: int) -> tuple[int, int]:
+    """绝对定位：cu-vp 走 zwlr_virtual_pointer，不受指针加速影响。"""
+    guard()
+    lay = layout()
+    if VP.exists():
+        vp("abs", x, y, lay["w"], lay["h"])
+    else:  # 兜底：uinput 相对位移（合成器有加速时不准）
+        cur = pos()
+        if cur is None:
+            raise SystemExit(f"! 缺 {VP.name}，且不知道指针当前位置；先移动一次或编译 cu-vp")
+        if (x, y) != cur:
+            run(["ydotool", "mousemove", "--", str(x - cur[0]), str(y - cur[1])])
+    remember(x, y)
+    return x, y
+
+
+BUTTONS = {"l": 0x00, "r": 0x01, "m": 0x02}
+VP_BUTTONS = {"l": "left", "r": "right", "m": "middle"}
+
+
+def click(button: str = "l", repeat: int = 1) -> None:
+    guard()
+    if VP.exists():
+        vp("click", VP_BUTTONS[button], repeat)
+        return
+    run(["ydotool", "click", f"--repeat={repeat}", f"0x{0xC0 | BUTTONS[button]:02X}"])
+
+
+def button(button: str, down: bool) -> None:
+    if VP.exists():
+        vp("button", VP_BUTTONS[button], "down" if down else "up")
+        return
+    run(["ydotool", "click", f"0x{(0x40 if down else 0x80) | BUTTONS[button]:02X}"])
+
+
+# ---------------------------------------------------------------- 键盘
+
+KEYMAP = {
+    "esc": 1, "escape": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8,
+    "8": 9, "9": 10, "0": 11, "minus": 12, "equal": 13, "backspace": 14, "tab": 15,
+    "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24,
+    "p": 25, "leftbrace": 26, "rightbrace": 27, "enter": 28, "return": 28, "ctrl": 29,
+    "control": 29, "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36,
+    "k": 37, "l": 38, "semicolon": 39, "apostrophe": 40, "grave": 41, "shift": 42,
+    "backslash": 43, "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    "comma": 51, "dot": 52, "period": 52, "slash": 53, "alt": 56, "space": 57,
+    "capslock": 58, "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88, "home": 102,
+    "up": 103, "pageup": 104, "left": 105, "right": 106, "end": 107, "down": 108,
+    "pagedown": 109, "insert": 110, "delete": 111, "del": 111, "super": 125,
+    "meta": 125, "win": 125, "menu": 127,
+}
+
+
+def key_codes(combo: str) -> list[str]:
+    codes = []
+    for part in combo.replace(" ", "").split("+"):
+        k = part.lower()
+        if k in KEYMAP:
+            codes.append(KEYMAP[k])
+        else:
+            raise SystemExit(f"! 未知按键: {part}（可用: {', '.join(sorted(KEYMAP))}）")
+    return [f"{c}:1" for c in codes] + [f"{c}:0" for c in reversed(codes)]
+
+
+def press(combo: str) -> None:
+    guard()
+    run(["ydotool", "key", *key_codes(combo)])
+
+
+def type_text(text: str, delay: int = 12) -> None:
+    """ASCII 走 uinput 敲键；含非 ASCII 走剪贴板 + ctrl+v（ydotool 打不了中文）。"""
+    guard()
+    if text.isascii():
+        run(["ydotool", "type", "--key-delay", str(delay), "--", text])
+        return
+    old = run(["wl-paste", "-n"], check=False).stdout
+    p = subprocess.run(["wl-copy"], input=text, text=True, env=ENV)
+    if p.returncode != 0:
+        raise SystemExit("! wl-copy 失败")
+    time.sleep(0.08)
+    press("ctrl+v")
+    time.sleep(0.15)
+    if old:
+        subprocess.run(["wl-copy"], input=old, text=True, env=ENV)
+
+
+# ---------------------------------------------------------------- 截图
+
+def draw_grid(img, origin: tuple[int, int], scale: float, step: int):
+    """在截图上画逻辑坐标网格：线间距 step 逻辑像素，标号写逻辑坐标。"""
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(img, "RGBA")
+    ox, oy = origin
+    x0 = -(-ox // step) * step
+    y0 = -(-oy // step) * step
+    while (x0 - ox) * scale <= img.width:
+        px = (x0 - ox) * scale
+        d.line([(px, 0), (px, img.height)], fill=(90, 200, 255, 70), width=1)
+        d.text((px + 2, 1), str(x0), fill=(120, 220, 255, 220))
+        x0 += step
+    while (y0 - oy) * scale <= img.height:
+        py = (y0 - oy) * scale
+        d.line([(0, py), (img.width, py)], fill=(90, 200, 255, 70), width=1)
+        d.text((1, py + 1), str(y0), fill=(120, 220, 255, 220))
+        y0 += step
+    return img
+
+
+def wake_screen() -> list[str]:
+    """grim 在输出断电时会一直卡住：先 dpms-on 再截。"""
+    off = [o["name"] for o in outputs() if o["enabled"] and o["power"].strip().lower() == "off"]
+    if off:
+        umbriel("msg", "dpms-on", check=False)
+        time.sleep(0.9)
+    return off
+
+
+def grab(lay: dict):
+    """逐输出 grim 截图后拼到同一张画布，返回 (画布, 逻辑→图像 的密度 px/逻辑px)。"""
+    from PIL import Image
+
+    tmp = Path(tempfile.mkdtemp(prefix="cu_grab_"))
+    tiles = []
+    for o in lay["outputs"]:
+        f = tmp / f"{o['name']}.png"
+        p = None
+        for attempt in (1, 2):
+            p = subprocess.run(["grim", "-o", o["name"], str(f)],
+                               capture_output=True, text=True, env=ENV, timeout=25)
+            if p.returncode == 0 and f.exists() and f.stat().st_size > 0:
+                break
+            if attempt == 1:
+                wake_screen()
+        else:
+            raise SystemExit(f"! grim 截不到 {o['name']}: {p.stderr.strip() if p else ''}")
+        tiles.append((o, Image.open(f)))
+
+    s = lay["uniform_scale"] or 1.0
+    ox, oy = lay["origin"]
+    width = max(round((o["x"] - ox) * s) + img.width for o, img in tiles)
+    height = max(round((o["y"] - oy) * s) + img.height for o, img in tiles)
+    canvas = Image.new("RGB", (width, height), (0, 0, 0))
+    for o, img in tiles:
+        canvas.paste(img.convert("RGB"), (round((o["x"] - ox) * s), round((o["y"] - oy) * s)))
+    shutil.rmtree(tmp, ignore_errors=True)
+    return canvas, s
+
+
+def shot(kind: str, crop: str | None, width: int, out: str | None, grid: int | None = None) -> dict:
+    from PIL import Image
+
+    lay = layout()
+    woken = wake_screen()
+    img, dens = grab(lay)  # 图像像素 = (逻辑 - origin) * dens
+    origin = lay["origin"]
+
+    if kind == "window":
+        aw = next((w for w in windows() if w["active"]), None)
+        if not aw:
+            raise SystemExit("! 没有活动窗口")
+        crop = f"{aw['x']},{aw['y']},{aw['w']},{aw['h']}"
+
+    if crop:
+        x, y, w, h = (int(v) for v in crop.split(","))
+        box = (round((x - origin[0]) * dens), round((y - origin[1]) * dens),
+               round((x + w - origin[0]) * dens), round((y + h - origin[1]) * dens))
+        box = (max(0, box[0]), max(0, box[1]), min(img.width, box[2]), min(img.height, box[3]))
+        img = img.crop(box)
+        origin = (x, y)
+
+    if width and img.width > width:
+        r = width / img.width
+        img = img.resize((width, max(1, round(img.height * r))), Image.LANCZOS)
+        dens *= r
+
+    scale = 1 / dens  # 逻辑像素 / 图像像素
+
+    if grid:
+        draw_grid(img, origin, scale, grid)
+
+    dest = Path(out) if out else SHOT_DIR / f"shot_{time.strftime('%H%M%S')}_{int(time.time()*1000)%1000:03d}.jpg"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    img.save(dest, quality=86, optimize=True)
+
+    meta = {
+        "path": str(dest),
+        "image": {"w": img.width, "h": img.height},
+        "logical_area": {"x": origin[0], "y": origin[1],
+                         "w": round(img.width * scale), "h": round(img.height * scale)},
+        "layout": {"w": lay["w"], "h": lay["h"],
+                   "origin": list(lay["origin"]),
+                   "outputs": [{"name": o["name"], "x": o["x"], "y": o["y"],
+                                "scale": o["scale"], "logical": [o["logical_w"], o["logical_h"]],
+                                "power": o["power"]} for o in lay["outputs"]]},
+        "scale": round(scale, 5),
+        "hint": "logical_x = origin.x + image_x * scale, logical_y = origin.y + image_y * scale",
+    }
+    if kind == "window":
+        meta["note"] = "窗口截图按窗口矩形裁剪，点击同样可用（没有阴影边距问题）"
+    if woken:
+        meta["woke_outputs"] = woken
+    return meta
+
+
+# ---------------------------------------------------------------- 子命令
+
+def cmd_windows(a) -> None:
+    ws = windows()
+    if a.pattern:
+        rx = re.compile(a.pattern, re.I)
+        ws = [w for w in ws if rx.search(w["title"]) or rx.search(w["cls"])]
+    ws.sort(key=lambda w: (not w["active"], w["minimized"], w["cls"]))
+    if a.json:
+        print(json.dumps(ws[: a.limit], ensure_ascii=False, indent=1))
+        return
+    print(f"{'id':34} {'app_id':24} {'geometry':>20}  title")
+    for w in ws[: a.limit]:
+        geo = f"{w['x']},{w['y']} {w['w']}x{w['h']}"
+        flags = ("*" if w["active"] else " ") + ("m" if w["minimized"] else " ") + ("f" if w["floating"] else " ")
+        print(f"{w['id'][:34]:34} {w['cls'][:24]:24} {geo:>20} {flags} {w['title'][:60]}")
+
+
+def cmd_active(a) -> None:
+    print(json.dumps(next((w for w in windows() if w["active"]), None), ensure_ascii=False))
+
+
+def cmd_focus(a) -> None:
+    rx = re.compile(a.pattern, re.I)
+    matches = [w for w in windows() if rx.search(w["title"]) or rx.search(w["cls"])]
+    if not matches:
+        raise SystemExit(f"! 没有匹配 {a.pattern!r} 的窗口")
+    w = matches[0]
+    for _ in range(12):
+        umbriel("msg", "window-focus", w["id"], check=False)
+        time.sleep(0.15)
+        cur = next((x for x in windows() if x["id"] == w["id"]), None)
+        if cur and cur["active"]:
+            if a.warp:
+                cx, cy = cur["x"] + cur["w"] // 2, cur["y"] + cur["h"] // 2
+                move_to(cx, cy)
+                cur["pointer"] = [cx, cy]
+            print(json.dumps(cur, ensure_ascii=False))
+            return
+    raise SystemExit(f"! 激活失败：{w['title']}")
+
+
+def cmd_close(a) -> None:
+    if a.pattern:
+        rx = re.compile(a.pattern, re.I)
+        w = next((x for x in windows() if rx.search(x["title"]) or rx.search(x["cls"])), None)
+        if not w:
+            raise SystemExit(f"! 没有匹配 {a.pattern!r} 的窗口")
+        umbriel("msg", "window-close", w["id"])
+        print(f"closed {w['cls']}: {w['title']}")
+    else:
+        umbriel("msg", "window-close")
+        print("closed focused window")
+
+
+def cmd_launch(a) -> None:
+    guard()
+    umbriel("msg", "spawn", " ".join(a.cmd))
+    print("spawned:", " ".join(a.cmd))
+
+
+def cmd_outputs(a) -> None:
+    lay = layout()
+    if a.json:
+        print(json.dumps(lay, ensure_ascii=False, indent=1))
+        return
+    print(f"{'name':10} {'pos':>12} {'logical':>12} {'scale':>6}  power")
+    for o in lay["outputs"]:
+        pos = f"{o['x']},{o['y']}"
+        size = f"{o['logical_w']}x{o['logical_h']}"
+        print(f"{o['name']:10} {pos:>12} {size:>12} {o['scale']:>6}  {o['power']}")
+    print(f"layout: {lay['w']}x{lay['h']} origin {lay['origin']}")
+
+
+def cmd_pos(a) -> None:
+    p = pos()
+    print(f"{p[0]} {p[1]}" if p else "unknown")
+
+
+def cmd_move(a) -> None:
+    print(*move_to(a.x, a.y))
+
+
+def cmd_click(a) -> None:
+    if a.x is not None:
+        move_to(a.x, a.y)
+    else:
+        pos_or_die()
+    click(a.button, a.repeat)
+    p = pos()
+    print(f"click {a.button} at {p[0]},{p[1]}" if p else f"click {a.button}")
+
+
+def cmd_drag(a) -> None:
+    guard()
+    if VP.exists():
+        lay = layout()
+        vp("drag", a.x1, a.y1, a.x2, a.y2, lay["w"], lay["h"])
+        remember(a.x2, a.y2)
+        print("ok")
+        return
+    move_to(a.x1, a.y1)
+    button(a.button, True)
+    time.sleep(0.12)
+    steps = 6
+    for i in range(1, steps + 1):
+        move_to(round(a.x1 + (a.x2 - a.x1) * i / steps), round(a.y1 + (a.y2 - a.y1) * i / steps))
+        time.sleep(0.03)
+    time.sleep(0.12)
+    button(a.button, False)
+    print("ok")
+
+
+def cmd_scroll(a) -> None:
+    guard()
+    clicks = abs(a.amount) * (1 if a.direction == "down" else -1)
+    if VP.exists():
+        vp("scroll", "horz" if a.horizontal else "vert", clicks)
+        return
+    step = "120" if clicks > 0 else "-120"
+    axis = "-x" if a.horizontal else "-y"
+    run(["ydotool", "mousemove", "--wheel", axis, step, "--repeat", str(abs(a.amount))])
+
+
+def cmd_type(a) -> None:
+    type_text(a.text, a.delay)
+    print("ok")
+
+
+def cmd_key(a) -> None:
+    press(a.combo)
+    print("ok")
+
+
+def cmd_shot(a) -> None:
+    meta = shot(a.kind, a.crop, a.width, a.out, a.grid)
+    sidecar = Path(meta["path"] + ".json")
+    sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    meta["meta"] = str(sidecar)
+    print(json.dumps(meta, ensure_ascii=False))
+
+
+def load_meta(path: str) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def img_to_logical(meta: dict, ix: float, iy: float) -> tuple[int, int]:
+    a, s = meta["logical_area"], meta["scale"]
+    return round(a["x"] + ix * s), round(a["y"] + iy * s)
+
+
+def cmd_at(a) -> None:
+    print(*img_to_logical(load_meta(a.meta), a.ix, a.iy))
+
+
+def cmd_imgclick(a) -> None:
+    x, y = img_to_logical(load_meta(a.meta), a.ix, a.iy)
+    move_to(x, y)
+    click(a.button, a.repeat)
+    print(f"click {a.button} at logical {x},{y}")
+
+
+def cmd_clip(a) -> None:
+    if a.set is not None:
+        subprocess.run(["wl-copy"], input=a.set, text=True, env=ENV)
+        print("ok")
+    else:
+        print(run(["wl-paste", "-n"], check=False).stdout, end="")
+
+
+def cmd_msg(a) -> None:
+    print(umbriel("msg", *a.action, check=False), end="")
+
+
+def cmd_env(a) -> None:
+    print(json.dumps({k: ENV.get(k) for k in
+                      ("XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR")},
+                     ensure_ascii=False))
+    print("umbriel :", shutil.which("umbriel", path=ENV.get("PATH")) or "缺失")
+    print("cu-vp   :", VP, "存在" if VP.exists() else "缺失（虚拟指针，绝对坐标）")
+    print("grim    :", shutil.which("grim", path=ENV.get("PATH")) or "缺失")
+    print("ydotool :", shutil.which("ydotool", path=ENV.get("PATH")) or "缺失")
+    print("locked  :", locked())
+    lay = layout()
+    print("layout  :", f"{lay['w']}x{lay['h']} origin {lay['origin']}",
+          "outputs:", ", ".join(f"{o['name']}@{o['scale']}x" for o in lay["outputs"]))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="cu", description="computer-use helper (Umbriel / wlroots Wayland)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("shot", help="截图（默认整屏，自动缩放）")
+    s.add_argument("--kind", choices=["screen", "window"], default="screen")
+    s.add_argument("--crop", help="逻辑坐标裁剪 x,y,w,h")
+    s.add_argument("--width", type=int, default=1600)
+    s.add_argument("--grid", type=int, help="叠加逻辑坐标网格（如 100）")
+    s.add_argument("-o", "--out")
+    s.set_defaults(fn=cmd_shot)
+
+    s = sub.add_parser("at", help="把截图里的像素坐标换算成逻辑坐标")
+    s.add_argument("meta", help="cu shot 输出的 JSON 文件")
+    s.add_argument("ix", type=float)
+    s.add_argument("iy", type=float)
+    s.set_defaults(fn=cmd_at)
+
+    s = sub.add_parser("imgclick", help="按截图坐标点击（自动换算）")
+    s.add_argument("meta")
+    s.add_argument("ix", type=float)
+    s.add_argument("iy", type=float)
+    s.add_argument("--button", choices=list(BUTTONS), default="l")
+    s.add_argument("--repeat", type=int, default=1)
+    s.set_defaults(fn=cmd_imgclick)
+
+    s = sub.add_parser("windows", help="列出窗口")
+    s.add_argument("pattern", nargs="?")
+    s.add_argument("--limit", type=int, default=25)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_windows)
+
+    s = sub.add_parser("active", help="当前活动窗口")
+    s.set_defaults(fn=cmd_active)
+
+    s = sub.add_parser("focus", help="按标题/app_id 激活窗口")
+    s.add_argument("pattern")
+    s.add_argument("--warp", action="store_true", help="同时把指针移到窗口中心")
+    s.set_defaults(fn=cmd_focus)
+
+    s = sub.add_parser("close", help="关闭窗口")
+    s.add_argument("pattern", nargs="?")
+    s.set_defaults(fn=cmd_close)
+
+    s = sub.add_parser("launch", help="用合成器启动命令（umbriel msg spawn）")
+    s.add_argument("cmd", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_launch)
+
+    s = sub.add_parser("outputs", help="输出/布局（逻辑坐标基准）")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_outputs)
+
+    s = sub.add_parser("pos", help="指针位置（本工具最后一次落点）")
+    s.set_defaults(fn=cmd_pos)
+
+    s = sub.add_parser("move", help="移动鼠标到逻辑坐标")
+    s.add_argument("x", type=int)
+    s.add_argument("y", type=int)
+    s.set_defaults(fn=cmd_move)
+
+    s = sub.add_parser("click", help="点击（可带坐标）")
+    s.add_argument("x", type=int, nargs="?")
+    s.add_argument("y", type=int, nargs="?")
+    s.add_argument("--button", choices=list(BUTTONS), default="l")
+    s.add_argument("--repeat", type=int, default=1)
+    s.set_defaults(fn=cmd_click)
+
+    s = sub.add_parser("drag", help="拖拽")
+    s.add_argument("x1", type=int); s.add_argument("y1", type=int)
+    s.add_argument("x2", type=int); s.add_argument("y2", type=int)
+    s.add_argument("--button", choices=list(BUTTONS), default="l")
+    s.set_defaults(fn=cmd_drag)
+
+    s = sub.add_parser("scroll", help="滚轮")
+    s.add_argument("amount", type=int, nargs="?", default=3)
+    s.add_argument("--direction", choices=["up", "down"], default="down")
+    s.add_argument("--horizontal", action="store_true")
+    s.set_defaults(fn=cmd_scroll)
+
+    s = sub.add_parser("type", help="输入文本（非 ASCII 走剪贴板）")
+    s.add_argument("text")
+    s.add_argument("--delay", type=int, default=12)
+    s.set_defaults(fn=cmd_type)
+
+    s = sub.add_parser("key", help="按键/组合键，如 ctrl+shift+t")
+    s.add_argument("combo")
+    s.set_defaults(fn=cmd_key)
+
+    s = sub.add_parser("clip", help="读/写剪贴板")
+    s.add_argument("--set")
+    s.set_defaults(fn=cmd_clip)
+
+    s = sub.add_parser("msg", help="逃生口：原样转给 `umbriel msg`")
+    s.add_argument("action", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_msg)
+
+    s = sub.add_parser("env", help="自检")
+    s.set_defaults(fn=cmd_env)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

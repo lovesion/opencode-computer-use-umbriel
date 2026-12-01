@@ -1,0 +1,13 @@
+# python
+__pycache__/
+*.pyc
+
+# build artifacts
+scripts/cu-vp
+scripts/src/*-protocol.c
+scripts/src/*-protocol.h
+
+# runtime artifacts
+*.jpg
+*.png
+!scripts/calib.html

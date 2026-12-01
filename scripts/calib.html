@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>cu-calib idle</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden;
+               background: #101418; color: #d8e0e8;
+               font-family: "DejaVu Sans Mono", monospace; }
+  #grid { position: absolute; inset: 0;
+          background-image:
+            repeating-linear-gradient(to right, #2a3540 0 1px, transparent 1px 100px),
+            repeating-linear-gradient(to bottom, #2a3540 0 1px, transparent 1px 100px); }
+  .lbl { position: absolute; font-size: 11px; color: #5f7a8a; }
+  .celltag { position: absolute; font-size: 20px; color: #33475a; }
+  #readout { position: absolute; left: 8px; bottom: 8px; font-size: 22px;
+             background: #0008; padding: 6px 10px; border-radius: 4px; color: #6ee7a8; }
+  #cross { position: absolute; width: 24px; height: 24px; margin: -12px 0 0 -12px;
+           border: 2px solid #ff5c5c; border-radius: 50%; display: none; }
+</style>
+</head>
+<body>
+<div id="grid"></div>
+<div id="cross"></div>
+<div id="readout">idle — click somewhere</div>
+<script>
+const body = document.body;
+for (let x = 0; x <= window.innerWidth; x += 200) {
+  for (let y = 0; y <= window.innerHeight; y += 200) {
+    const d = document.createElement('div');
+    d.className = 'lbl';
+    d.style.left = (x + 4) + 'px';
+    d.style.top = (y + 2) + 'px';
+    d.textContent = x + ',' + y;
+    body.appendChild(d);
+  }
+}
+let downAt = null;
+const cross = document.getElementById('cross');
+const readout = document.getElementById('readout');
+addEventListener('mousedown', (e) => {
+  downAt = [e.clientX, e.clientY];
+  cross.style.display = 'block';
+  cross.style.left = e.clientX + 'px';
+  cross.style.top = e.clientY + 'px';
+  const msg = `down ${e.clientX},${e.clientY}`;
+  readout.textContent = msg;
+  document.title = 'cu-calib ' + msg;
+});
+addEventListener('mouseup', (e) => {
+  const cx = Math.floor(e.clientX / 100), cy = Math.floor(e.clientY / 100);
+  if (!downAt) return;
+  const msg = `drag ${downAt[0]},${downAt[1]} -> ${e.clientX},${e.clientY} cell ${cx},${cy}`;
+  readout.textContent = msg;
+  document.title = 'cu-calib ' + msg;
+});
+</script>
+</body>
+</html>
