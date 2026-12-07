@@ -1,3 +1,5 @@
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 # opencode-computer-use-umbriel
 
 Computer-use skill for AI agents on the [Umbriel](https://github.com/noctalia-dev/umbriel) Wayland compositor (wlroots).
